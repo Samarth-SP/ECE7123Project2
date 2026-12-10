@@ -138,12 +138,16 @@ def grpo(a):
     from datasets import Dataset
     from transformers import set_seed
     from trl import GRPOConfig, GRPOTrainer
-    from reward import arithmetic_reward
+    from reward import arithmetic_reward, partial_reward
     set_seed(a.seed)
     model, tok, bf16 = load_base()
     model, n = add_lora(model, a)
     rows = read(a.data)
     if a.difficulty: rows = [r for r in rows if r['difficulty'] in a.difficulty.split(',')]
+    if a.mixed_only:  # keep questions the starting model solves sometimes but not always (nonzero group variance)
+        rate = json.loads(Path(a.mixed_only).read_text())
+        rows = [r for r in rows if 0 < rate[r['id']] < 1]
+        print(f'Mixed-outcome questions kept: {len(rows)}')
     ds = Dataset.from_list([{'prompt': messages(r['expression']), 'answer': int(r['answer'])} for r in rows])
     cuda = device() == 'cuda'
     # One optimizer step = `prompts` questions x `num_gen` completions, in microbatches of 2 completions.
@@ -154,13 +158,41 @@ def grpo(a):
                      temperature=a.temp, top_p=1.0, top_k=None, beta=a.beta, loss_type='grpo', num_iterations=1,
                      fp16=cuda and not bf16, bf16=cuda and bf16,  # MPS: weights already BF16, no AMP flags
                      gradient_checkpointing=True, gradient_checkpointing_kwargs={'use_reentrant': False},
-                     use_vllm=False, logging_steps=5, save_strategy='no', report_to='none',
+                     use_vllm=False, logging_steps=5, disable_tqdm=True, save_strategy='no', report_to='none',
                      remove_unused_columns=False, seed=a.seed)
-    trainer = GRPOTrainer(model=model, args=cfg, processing_class=tok, reward_funcs=arithmetic_reward, train_dataset=ds)
+    trainer = GRPOTrainer(model=model, args=cfg, processing_class=tok, reward_funcs=partial_reward if a.reward == 'partial' else arithmetic_reward, train_dataset=ds)
     start = time.monotonic()
     if cuda: torch.cuda.reset_peak_memory_stats()
     trainer.train()
     finish(a, trainer.model, tok, n, start, trainer.state.log_history, steps=a.steps)
+
+
+def passrate(a):
+    """Sample `num_gen` completions per training question; save the fraction correct per question id."""
+    import torch
+    from peft import PeftModel
+    from transformers import set_seed
+    set_seed(a.seed)
+    model, tok, _ = load_base()
+    if a.adapter: model = PeftModel.from_pretrained(model, str(a.adapter))
+    model.eval()
+    rows = read(a.data)
+    if a.difficulty: rows = [r for r in rows if r['difficulty'] in a.difficulty.split(',')]
+    rate = {}
+    for i in range(0, len(rows), a.batch):
+        batch = rows[i:i + a.batch]
+        prompts = [tok.apply_chat_template(messages(r['expression']), tokenize=False, add_generation_prompt=True) for r in batch]
+        inputs = tok(prompts, padding=True, add_special_tokens=False, return_tensors='pt').to(device())
+        with torch.inference_mode():
+            ids = model.generate(**inputs, max_new_tokens=a.max_len, do_sample=True, temperature=a.temp, top_p=1.0,
+                                 top_k=0, num_return_sequences=a.num_gen, pad_token_id=tok.pad_token_id)
+        texts = tok.batch_decode(ids[:, inputs['input_ids'].shape[1]:], skip_special_tokens=True)
+        for j, r in enumerate(batch):
+            rate[r['id']] = sum(parse_answer(t) == int(r['answer']) for t in texts[j * a.num_gen:(j + 1) * a.num_gen]) / a.num_gen
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    a.output.write_text(json.dumps(rate, indent=1))
+    v = list(rate.values())
+    print(f'n={len(v)}  always right {sum(x == 1 for x in v)}  never {sum(x == 0 for x in v)}  mixed {sum(0 < x < 1 for x in v)}')
 
 
 def finish(a, model, tok, n, start, log, **extra):
@@ -190,7 +222,7 @@ def predict(a):
         prompts = [tok.apply_chat_template(messages(r['expression']), tokenize=False, add_generation_prompt=True) for r in batch]
         inputs = tok(prompts, padding=True, add_special_tokens=False, return_tensors='pt').to(device())
         with torch.inference_mode():
-            ids = model.generate(**inputs, max_new_tokens=a.max_new_tokens, do_sample=False,
+            ids = model.generate(**inputs, max_new_tokens=a.max_new_tokens, do_sample=False, temperature=None, top_p=None, top_k=None,
                                  pad_token_id=tok.pad_token_id, use_cache=True)
         texts = tok.batch_decode(ids[:, inputs['input_ids'].shape[1]:], skip_special_tokens=True)
         for r, t in zip(batch, texts):
@@ -240,6 +272,18 @@ if __name__ == '__main__':
     g.add_argument('--temp', type=float, default=0.9)
     g.add_argument('--beta', type=float, default=0.02, help='KL penalty')
     g.add_argument('--difficulty', default='', help='e.g. medium,hard to filter training questions')
+    g.add_argument('--reward', choices=['starter', 'partial'], default='starter')
+    g.add_argument('--mixed-only', type=Path, help='passrate json; train only on questions with 0 < pass rate < 1')
+    r = sub.add_parser('passrate')
+    r.add_argument('--adapter', type=Path)
+    r.add_argument('--data', type=Path, default=Path('data/train.csv'))
+    r.add_argument('--output', type=Path, required=True)
+    r.add_argument('--difficulty', default='')
+    r.add_argument('--num-gen', type=int, default=8)
+    r.add_argument('--temp', type=float, default=1.0)
+    r.add_argument('--max-len', type=int, default=128)
+    r.add_argument('--batch', type=int, default=16)
+    r.add_argument('--seed', type=int, default=42)
     e = sub.add_parser('predict')
     e.add_argument('--data', type=Path, default=Path('data/validation.csv'))
     e.add_argument('--adapter', type=Path)
@@ -248,4 +292,4 @@ if __name__ == '__main__':
     e.add_argument('--limit', type=int, default=0)
     e.add_argument('--max-new-tokens', type=int, default=128)
     a = p.parse_args()
-    {'sft': sft, 'grpo': grpo, 'predict': predict}[a.mode](a)
+    {'sft': sft, 'grpo': grpo, 'predict': predict, 'passrate': passrate}[a.mode](a)

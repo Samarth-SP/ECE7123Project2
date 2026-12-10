@@ -18,6 +18,16 @@ def arithmetic_reward(completions, answer, **kwargs):
             0.1 if parse_answer(t) != INVALID else 0.0
             for t,a in zip(texts,answer)]
 
+def partial_reward(completions, answer, **kwargs):
+    # Project addition: like arithmetic_reward, but a well-formatted wrong answer earns 0.1 + up to 0.4 for
+    # closeness (relative error), so groups where every sample is wrong still rank near misses above far misses.
+    texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
+    out = []
+    for t, a in zip(texts, answer):
+        p, a = parse_answer(t), int(a)
+        out.append(1.0 if p == a else 0.0 if p == INVALID else 0.1 + 0.4 * max(0.0, 1 - abs(p - a) / max(abs(a), 1)))
+    return out
+
 def messages(expression):
     return [{'role':'user','content':f'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42'}]
 
@@ -27,4 +37,6 @@ if __name__=='__main__':
     for text in ('7','FINAL: 7\nFINAL: 8','FINAL: 7.0','FINAL: 7\nextra',''):
         assert parse_answer(text)==INVALID
     assert arithmetic_reward(['FINAL: 7','FINAL: 8','7'],[7,7,7])==[1.0,0.1,0.0]
+    assert partial_reward(['FINAL: 7','FINAL: 6','FINAL: 700','7'],[7,7,7,7])[0::2]==[1.0,0.1]
+    assert abs(partial_reward(['FINAL: 2576'],[2467])[0]-(0.1+0.4*(1-109/2467)))<1e-9
     print('Parser and reward tests passed.')

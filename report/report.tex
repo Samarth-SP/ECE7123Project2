@@ -1,0 +1,159 @@
+\documentclass[letterpaper]{article} % DO NOT CHANGE THIS
+\usepackage{aaai2027}  % DO NOT CHANGE THIS
+\usepackage[hyphens]{url}  % DO NOT CHANGE THIS
+\usepackage{graphicx} % DO NOT CHANGE THIS
+\urlstyle{rm} % DO NOT CHANGE THIS
+\def\UrlFont{\rm}  % DO NOT CHANGE THIS
+\usepackage{natbib}  % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\usepackage{caption} % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\frenchspacing  % DO NOT CHANGE THIS
+\setlength{\pdfpagewidth}{8.5in} % DO NOT CHANGE THIS
+\setlength{\pdfpageheight}{11in} % DO NOT CHANGE THIS
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\pdfinfo{
+/TemplateVersion (2027.2)
+}
+\nocopyright % course report, not an AAAI publication
+
+\setcounter{secnumdepth}{0}
+
+\title{ECE-GY 7123 Project 2 Report}
+\author{
+    Samarth Pusegaonkar
+}
+\affiliations{
+    New York University\\
+    ssp6681@nyu.edu
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We adapt Qwen2.5-0.5B-Instruct to integer arithmetic using under 1M trainable LoRA parameters. We train it with a supervised (SFT) warm start followed by Group Relative Policy Optimization (GRPO). The frozen model reaches 46.0\% validation accuracy and the supplied GRPO baseline 48.0\%. Both fail almost completely on hard questions (3\%), because the model answers without showing working. An SFT warm start on step-by-step traces built from the training questions raises accuracy to 94.7\%. GRPO on top of SFT then reaches 95.3\% (86\% on hard questions) with a rank-1 adapter on every linear layer (549{,}888 parameters). Most of the project went into understanding why GRPO struggles after SFT. Without intervention, about 73\% of sampled groups receive identical rewards and contribute no gradient. Raising the learning rate to compensate collapses the policy. Filtering training questions to those the model solves only sometimes cuts the zero-variance fraction to 0.41 and gives the only consistently positive GRPO update. GRPO alone, without SFT, gains 8 points over the base model, but it learns to drop its working entirely. It scores 93.3\% on the public leaderboard. All experiments ran on an Apple M3 Max laptop GPU, and the final model trains in about 22 minutes. Code: \url{https://github.com/Samarth-SP/ECE7123Project2}.
+\end{abstract}
+
+\section{Introduction}
+
+\subsection{The Competition}
+The task is a Kaggle competition on synthetic integer arithmetic. Questions use addition, subtraction, multiplication and parentheses at three difficulty levels: easy (\texttt{47 + 38}), medium (\texttt{36 + 7 * 8}) and hard (\texttt{23 * 14 - 37}, \texttt{(43 - 17) * 6}). There are 1{,}800 training, 300 validation and 600 test questions, split equally across difficulties. The model must end its output with a line \texttt{FINAL: <integer>}, and a fixed parser scores exact-match accuracy. Inference must use a single greedy completion of at most 128 new tokens, with a fixed prompt and no external computation. Training is restricted to LoRA adapters with at most $10^6$ parameters on the frozen Qwen2.5-0.5B-Instruct model~\citep{qwen2025qwen25}, and GRPO must be part of the method.
+
+\subsection{LoRA}
+LoRA~\citep{hu2022lora} freezes a weight matrix $W\in\mathbb{R}^{d_\text{out}\times d_\text{in}}$ and learns a low-rank update $W' = W + \frac{\alpha}{r}BA$, with $A\in\mathbb{R}^{r\times d_\text{in}}$ and $B\in\mathbb{R}^{d_\text{out}\times r}$. Each adapted matrix costs $r(d_\text{in}+d_\text{out})$ parameters. Qwen2.5-0.5B has 24 layers. The attention projections $q,o$ are $896\times896$ and $k,v$ are $896\to128$. The MLP projections gate and up are $896\to4864$, and down is $4864\to896$. Adapting $q,v$ costs $67{,}584$ parameters per unit of rank, and adapting all seven linear layers costs $549{,}888$. The budget therefore allows $q,v$ up to rank 14, $q,k,v,o$ up to rank 7, or all linear layers at rank 1.
+
+\subsection{GRPO}
+GRPO~\citep{shao2024deepseekmath} samples a group of $G$ completions $y_1,\dots,y_G$ for each question and scores them with a reward $R_i$. Each completion's advantage is its reward relative to the group, $\hat A_i = (R_i-\bar R)/(s_R+\epsilon)$. The policy then maximizes a clipped importance-weighted objective, optionally with a KL penalty $\beta$ toward a reference model. No value network is needed. The group itself is the baseline. A direct consequence matters throughout this project: \emph{if every completion in a group receives the same reward, every advantage is zero and the question contributes no policy gradient}. We use the TRL implementation~\citep{vonwerra2020trl} with PEFT~\citep{mangrulkar2022peft}. With one policy update per generation batch (\texttt{num\_iterations=1}), the importance ratio is exactly 1. The clipping is then inactive, and the update reduces to a group-normalized policy gradient. The starter reward is 1.0 for a correct answer, 0.1 for a well-formatted wrong answer, and 0 otherwise.
+
+\section{Methodology}
+
+\subsection{Setup}
+We extended the starter script into \texttt{run.py}, with \texttt{sft}, \texttt{grpo}, \texttt{passrate} and \texttt{predict} commands. A notebook drives every stage as a subprocess and skips stages whose outputs already exist. The starter assumes CUDA. We added an Apple-silicon (MPS) path in which base weights load in BF16 and adapters stay in FP32. Every run used one M3 Max (36\,GB unified memory). All models are evaluated with the competition protocol: the starter prompt, greedy decoding, 128 new tokens and the starter parser. This includes the base model and the supplied baseline, which originally used 64 tokens. All seeds are 42.
+
+\subsection{Diagnosis of the Baselines}
+The frozen model scores 95\% on easy, 40\% on medium and 3\% on hard questions. Its completions average about 11 tokens: it states an answer without working. Running the supplied GRPO baseline (rank 8 on $q,v$, $G=4$, 64 completion tokens, $\beta=0.02$, lr $2\times10^{-5}$, 150 steps) changes little (48.0\%). During training, 60\% of its groups already had zero reward variance.
+
+\subsection{SFT Warm Start}
+The assignment allows an SFT warm start on the provided training questions and answers. For each training expression we build a target trace with one binary operation per line, innermost first, followed by the answer. For example, \texttt{(43 - 17) * 6} becomes \texttt{43 - 17 = 26 / 26 * 6 = 156 / FINAL: 156}, where ``/'' marks a line break. The trace is produced by walking the expression's syntax tree in Python, and every trace is asserted to equal the provided label. We note this explicitly: the intermediate values are derived from the training expressions themselves. No new problems are generated, no validation or test question is trained on, and no computation outside the model occurs at inference time. The loss is cross-entropy on completion tokens only, with prompt tokens masked. We train for 2 epochs (226 steps) with batch 16, AdamW at lr $2\times10^{-4}$, linear warmup and decay, gradient clipping at 1.0, and $\alpha=2r$. The loop is adapted from our Homework 3 LoRA experiment.
+
+\paragraph{LoRA shape (controlled variation 1).}
+We compared three shapes with identical SFT settings: the starter's $q,v$ at rank 8, all seven linear layers at rank 1 (a similar parameter count), and the MLP projections only at rank 2. Table~\ref{tab:shape} shows they are statistically indistinguishable. Their difference is 2 of 100 hard questions, and they fail on the same two-digit multiplications. We continued with all-linear rank 1, which scored highest.
+
+\begin{table}[t]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Shape & Params & All & Hard \\
+\midrule
+$q,v$, $r=8$ (starter) & 540{,}672 & 94.0 & 82 \\
+all linear, $r=1$ & 549{,}888 & \textbf{94.7} & \textbf{84} \\
+MLP (gate/up/down), $r=2$ & 829{,}440 & 94.0 & 82 \\
+\bottomrule
+\end{tabular}
+\caption{SFT-only validation accuracy (\%) by adapter shape. Easy and medium are 100\% for all three.}
+\label{tab:shape}
+\end{table}
+
+\subsection{GRPO after SFT}
+After SFT, easy and medium are at 100\%, so GRPO trains on hard questions only. Nearly every remaining validation error is a wrong two-digit by two-digit product (e.g.\ \texttt{39 * 64 = 2576}), followed by a correct subtraction. We use 128 completion tokens, 16 completions per optimizer step (2 completions per micro-batch), and 300 steps. We set $\beta=0$. In TRL, the KL reference of a PEFT model is the model with the adapter disabled, i.e.\ the \emph{base} model, so a KL penalty would pull the policy back toward the pre-SFT behaviour we are trying to improve on.
+
+\paragraph{Learning rate and group size (controlled variation 2).}
+Table~\ref{tab:grpo} (top) shows GRPO on all 600 hard training questions. For each run we count the validation questions it \emph{fixed} and \emph{broke} relative to the SFT model, which is more informative than accuracy differences of 1--2 points. At lr $2\times10^{-5}$ the greedy outputs change on only 2 of 300 questions. At $10^{-4}$, 8 outputs change, with 2 fixed and 2 broken. At $3\times10^{-4}$ the policy collapses: by the end 99\% of groups have zero variance, and 41 previously correct questions are lost. With the batch held at 16 completions, group sizes $G=4$ and $G=16$ sit within the same noise band. The diagnosis is the zero-variance fraction of about 0.73. The SFT model is \emph{consistently} right on most hard questions and \emph{consistently} wrong on a few, so most groups carry no gradient.
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrc}
+\toprule
+GRPO run (from SFT) & Hard & Fix & Break & Zero-var. \\
+\midrule
+\multicolumn{5}{l}{\emph{All hard questions, $T=1.0$}} \\
+$G=8$, lr $2\mathrm{e}{-5}$ & 84 & 0 & 0 & .73/.73 \\
+$G=8$, lr $1\mathrm{e}{-4}$ & 84 & 2 & 2 & .72/.79 \\
+$G=8$, lr $3\mathrm{e}{-4}$ & 51 & 0 & 41 & .85/.99 \\
+$G=4$, lr $2\mathrm{e}{-5}$ & 86 & 2 & 0 & .84/.84 \\
+$G=16$, lr $2\mathrm{e}{-5}$ & 83 & 0 & 1 & .63/.59 \\
+\midrule
+\multicolumn{5}{l}{\emph{Mixed-outcome questions only, lr $5\mathrm{e}{-5}$}} \\
+$G=8$, $T=1.0$ \textbf{(final)} & \textbf{86} & 2 & 0 & .41/.55 \\
+\quad + partial-credit reward & 85 & 1 & 0 & .31/.54 \\
+$G=16$, $T=1.2$ & 82 & 1 & 3 & .59/.59 \\
+$G=16$, $T=1.2$, lr $1\mathrm{e}{-4}$ & 83 & 2 & 3 & .57/.57 \\
+\bottomrule
+\end{tabular}
+\caption{GRPO after SFT (SFT alone: 84\% hard). Fix/Break are validation questions changed relative to SFT. Zero-var.\ is the fraction of zero-reward-variance groups in the first/last quarter of training. Easy and medium remain 100\% except at lr $3\mathrm{e}{-4}$.}
+\label{tab:grpo}
+\end{table}
+
+\paragraph{Filtering to mixed-outcome questions.}
+The assignment asks how zero-variance groups should affect the choice of training questions. We measure each hard training question's pass rate before GRPO, using 8 samples from the SFT model at $T=1.0$. Of 600 questions, 382 are always solved, 49 never, and 169 sometimes. Training only on those 169 cuts the initial zero-variance fraction from 0.73 to 0.41. The sampled reward then rises steadily, from 0.68 to 0.81 (Figure~\ref{fig:curves}). On validation, this run fixes 2 hard questions and breaks none. It ties with $G=4$ as the only configuration without regressions, and we choose it as the final method because its training signal is clearly stronger.
+
+\paragraph{Reward shaping and exploration.}
+Two further levers targeted the remaining zero-variance groups. A partial-credit reward gives a well-formatted wrong answer $0.1 + 0.4\max(0, 1-|\hat y-y|/|y|)$, so an all-wrong group still ranks near misses above far misses. It produced the same result as the starter reward. Sampling at higher temperature with larger groups ($T=1.2$, $G=16$) doubles the mixed questions to 348, and 16 of the 49 never-solved questions become solvable sometimes. But it did not improve validation, and it introduced regressions. The extra successes are mostly lucky samples on products the model cannot compute reliably. Reinforcing them does not transfer to unseen products.
+
+\subsection{GRPO without SFT}
+To isolate what RL alone can do, we trained a fresh all-linear rank-1 adapter with GRPO from the base model. It used the 970 training questions (of 1{,}800) with mixed outcomes for the base model, partial-credit reward, $T=0.9$, lr $10^{-4}$ and 500 steps. It improves the base model from 46.0\% to 54.0\% (27 questions fixed, 3 broken). Easy rises to 100\% and medium from 40\% to 57\%. However, mean completion length falls from about 7 to 6 tokens. GRPO reinforced answering directly in the right format, and hard accuracy stays at 5\%. As a diagnostic, prompting the base model to work step by step showed that its (verbose, badly formatted) working reaches the right hard answer about 80\% of the time. The arithmetic ability exists, but the base policy almost never samples concise working, so GRPO has nothing to reinforce.
+
+\section{Results}
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrr}
+\toprule
+Method & All & Easy & Med. & Hard \\
+\midrule
+Frozen base model & 46.0 & 95 & 40 & 3 \\
+Supplied GRPO baseline & 48.0 & 97 & 44 & 3 \\
+GRPO only (from base) & 54.0 & 100 & 57 & 5 \\
+SFT only & 94.7 & 100 & 100 & 84 \\
+\textbf{SFT + GRPO (final)} & \textbf{95.3} & \textbf{100} & \textbf{100} & \textbf{86} \\
+\bottomrule
+\end{tabular}
+\caption{Validation accuracy (\%), 300 questions. All rows use the competition inference protocol.}
+\label{tab:main}
+\end{table}
+
+Table~\ref{tab:main} summarizes the main comparison. The final method reaches 95.3\% on validation and 93.3\% on the public leaderboard. The configuration is LoRA rank 1 on all seven linear projections of every transformer layer ($\alpha=2$, 549{,}888 trainable parameters). It is trained with 2 epochs of SFT, then 300 GRPO steps on the 169 mixed-outcome hard questions: $G=8$, 2 questions per step, $T=1.0$, $\beta=0$, lr $5\times10^{-5}$, starter reward and 128 completion tokens. Training takes 5.7 minutes for SFT, about 2.5 minutes for the pass-rate filter and 13.8 minutes for GRPO on an Apple M3 Max GPU. GRPO used about 2.1\,GB of GPU memory. MPS reports current rather than peak allocation. No test prediction is invalid.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{grpo_curves.pdf}
+\caption{GRPO after SFT (30-step rolling means). Left: mean sampled reward. Right: fraction of zero-variance groups. Filtering (green) starts with far fewer dead groups and its reward rises. At lr $3\times10^{-4}$ (orange) the policy collapses toward identical samples.}
+\label{fig:curves}
+\end{figure}
+
+\paragraph{Successes and failures.}
+Every hard success and failure follows the trained format, so errors are purely arithmetic. For example, the model correctly answers \texttt{66 * 78 - 26} with \texttt{66 * 78 = 5148 / 5148 - 26 = 5122 / FINAL: 5122}. It fails on \texttt{39 * 64 - 29} with \texttt{39 * 64 = 2576 / 2576 - 29 = 2547}, where the true product is 2496. Here the subtraction is right but the product is wrong. All 14 remaining validation errors are hard questions that contain a two-digit by two-digit product, and in 13 of them the product itself is wrong. Parenthesized questions such as \texttt{(75 - 23) * 7} are solved reliably.
+
+\section{Conclusion}
+With 549{,}888 LoRA parameters, an SFT warm start followed by filtered GRPO reaches 95.3\% validation accuracy and 93.3\% on the public leaderboard. The SFT warm start does most of the work, and we report that plainly. GRPO's contribution on top of it is a small, regression-free refinement: +2 hard questions, which is within noise on 100 questions. Our main lesson is about \emph{why} GRPO's leverage is limited here. A group-relative method learns only from questions where its own samples disagree. After SFT the model is confidently right or confidently wrong on almost every question, so most groups are dead. The obvious fix, a larger step size, is bounded by collapse. Filtering for disagreement is the intervention that worked. Reward shaping and more exploration increase disagreement, but on errors that reflect missing skill (multi-digit multiplication) rather than an unreliable policy. RL sharpens behaviours the policy already samples. It did not create new arithmetic ability, either on top of SFT or from the base model.
+
+\paragraph{Reproducibility.}
+A single notebook (\texttt{proj.ipynb}) drives every run through \texttt{run.py} and regenerates every table and figure. The training/inference script extends the course starter code, and the SFT loop is adapted from our Homework 3. Code, final adapter and exact inference command: \url{https://github.com/Samarth-SP/ECE7123Project2}.
+
+\bibliography{references}
+
+\end{document}
