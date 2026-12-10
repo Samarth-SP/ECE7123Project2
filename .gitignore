@@ -1,0 +1,21 @@
+# Kaggle data (download separately, see README)
+data/
+
+# Runs: only the submitted adapter is tracked
+runs/*
+!runs/final/
+
+# LaTeX build artifacts
+report/*.aux
+report/*.log
+report/*.bbl
+report/*.blg
+report/*.fls
+report/*.fdb_latexmk
+report/*.out
+report/*.synctex.gz
+
+.venv/
+.DS_Store
+.ipynb_checkpoints/
+__pycache__/
